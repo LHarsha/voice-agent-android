@@ -399,7 +399,7 @@ public class AssistantActivity extends Activity implements Brain.Host {
 
     private void updateSetupChip() {
         if (setupChip != null) setupChip.setVisibility(isDefaultAssistant() ? View.GONE : View.VISIBLE);
-        if (smartChip != null) smartChip.setVisibility(Gemini.enabled(this) ? View.GONE : View.VISIBLE);
+        if (smartChip != null) smartChip.setVisibility(Smart.enabled(this) ? View.GONE : View.VISIBLE);
     }
 
     // ------------------------------------------------------------------ smart mode settings
@@ -415,13 +415,12 @@ public class AssistantActivity extends Activity implements Brain.Host {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(22), dp(8), dp(22), 0);
         TextView info = new TextView(this);
-        info.setText("Smart mode uses Google's Gemini AI to understand what you say, so you can talk naturally "
-                + "and ask anything. It's free: you only need a free API key.\n\n"
-                + "1. Tap \"Get free key\" and sign in with your Google account.\n"
-                + "2. Tap \"Create API key\", then copy it.\n"
-                + "3. Come back, paste it below, and tap Save.\n\n"
-                + "Privacy: what you say is sent to Google to be understood. On the free tier Google may use it to "
-                + "improve its products. Your contacts and notes stay on the phone. Simple commands like the time "
+        info.setText("Smart mode uses free AI to understand what you say, so you can talk naturally and ask anything. "
+                + "Add one or both free keys. With both, Groq answers first (fastest) and Gemini takes over when Groq is busy.\n\n"
+                + "Gemini: tap \"Gemini key\", sign in with Google, tap \"Create API key\" and copy it.\n"
+                + "Groq: tap \"Groq key\", sign up free, tap \"Create API Key\" and copy it.\n\n"
+                + "Privacy: what you say is sent to Google or Groq to be understood. On free tiers they may use it to "
+                + "improve their products. Your contacts and notes stay on the phone. Simple commands like the time "
                 + "or the flashlight never leave the phone.");
         info.setTextSize(14);
         box.addView(info);
@@ -431,26 +430,42 @@ public class AssistantActivity extends Activity implements Brain.Host {
         keyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         keyInput.setText(Gemini.key(this));
         box.addView(keyInput);
+        EditText groqInput = new EditText(this);
+        groqInput.setHint("Paste your Groq API key");
+        groqInput.setSingleLine(true);
+        groqInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        groqInput.setText(Groq.key(this));
+        box.addView(groqInput);
+        LinearLayout links = new LinearLayout(this);
+        links.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] keyLinks = {{"Gemini key", "https://aistudio.google.com/apikey"}, {"Groq key", "https://console.groq.com/keys"}};
+        for (String[] l : keyLinks) {
+            android.widget.Button b = new android.widget.Button(this, null, android.R.attr.borderlessButtonStyle);
+            b.setText(l[0]);
+            b.setOnClickListener(v -> {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(l[1])).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } catch (ActivityNotFoundException ignored) {
+                }
+            });
+            links.addView(b);
+        }
+        box.addView(links);
 
         android.app.AlertDialog d = new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Smart mode")
                 .setView(box)
                 .setPositiveButton("Save", (dialog, which) -> {
                     String k = keyInput.getText().toString().replaceAll("\\s+", "");
+                    String gk = groqInput.getText().toString().replaceAll("\\s+", "");
                     Gemini.setKey(this, k);
+                    Groq.setKey(this, gk);
                     brain.newSession();
                     updateSetupChip();
-                    if (k.isEmpty()) {
+                    if (k.isEmpty() && gk.isEmpty()) {
                         say("Smart mode is off. I'll use offline mode.");
                     } else {
                         testSmartMode();
-                    }
-                })
-                .setNeutralButton("Get free key", (dialog, which) -> {
-                    try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://aistudio.google.com/apikey"))
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                    } catch (ActivityNotFoundException ignored) {
                     }
                 })
                 .setNegativeButton("Cancel", null)
@@ -461,25 +476,31 @@ public class AssistantActivity extends Activity implements Brain.Host {
     /** One quick request so the user knows right away whether the key works. */
     private void testSmartMode() {
         thinking();
-        Gemini g = new Gemini(this);
         new Thread(() -> {
-            String msg;
-            try {
-                org.json.JSONObject r = g.understand("Say a one-line hello confirming smart mode works.");
-                String sayText = r.optString("say", "").trim();
-                msg = "Smart mode is on. " + (sayText.isEmpty() ? "" : sayText);
-            } catch (Gemini.KeyException e) {
-                msg = "That key didn't work. " + e.getMessage();
-            } catch (Gemini.RateLimitException e) {
-                msg = "The key works, but the free limit is used up for now. Try again in a minute.";
-            } catch (java.net.UnknownHostException | java.net.SocketTimeoutException | java.net.ConnectException e) {
-                msg = "I couldn't connect to Google. Check that the phone is online, then try again.";
-            } catch (Exception e) {
-                msg = "Smart mode isn't working yet. Google said: " + e.getMessage();
-            }
-            String m = msg;
+            // Test each saved key on its own, so a bad one doesn't hide behind a good one.
+            StringBuilder out = new StringBuilder();
+            if (Groq.enabled(this)) out.append("Groq: ").append(testKey(true)).append(' ');
+            if (Gemini.enabled(this)) out.append("Gemini: ").append(testKey(false));
+            String m = out.toString().trim();
             runOnUi(() -> say(m));
         }).start();
+    }
+
+    private String testKey(boolean groq) {
+        String hello = "Say a one-line hello confirming smart mode works.";
+        try {
+            if (groq) new Groq(this).understand(hello);
+            else new Gemini(this).understand(hello);
+            return "working.";
+        } catch (Gemini.KeyException e) {
+            return "that key didn't work. " + e.getMessage();
+        } catch (Gemini.RateLimitException e) {
+            return "the key works, but the free limit is used up for now.";
+        } catch (java.net.UnknownHostException | java.net.SocketTimeoutException | java.net.ConnectException e) {
+            return "couldn't connect. Check that the phone is online.";
+        } catch (Exception e) {
+            return "not working yet: " + e.getMessage();
+        }
     }
 
     private void openAssistantSettings() {
@@ -835,6 +856,7 @@ public class AssistantActivity extends Activity implements Brain.Host {
 
     @Override
     public void say(String text) {
+        android.util.Log.d("VoiceAgent", "Say: " + text);
         addBubble(text, false);
         status.setText("");
         speak(text, false);
@@ -842,6 +864,7 @@ public class AssistantActivity extends Activity implements Brain.Host {
 
     @Override
     public void ask(String text) {
+        android.util.Log.d("VoiceAgent", "Ask: " + text);
         addBubble(text, false);
         status.setText("");
         speak(text, true);
@@ -849,7 +872,9 @@ public class AssistantActivity extends Activity implements Brain.Host {
 
     @Override
     public boolean launch(Intent intent, String text) {
-        if (!launchQuiet(intent)) return false;
+        boolean ok = launchQuiet(intent);
+        android.util.Log.d("VoiceAgent", "Launch " + intent + " ok=" + ok + (text == null ? "" : " say: " + text));
+        if (!ok) return false;
         if (text == null || text.isEmpty()) {
             finish();
         } else {
@@ -867,6 +892,7 @@ public class AssistantActivity extends Activity implements Brain.Host {
             startActivity(intent);
             return true;
         } catch (ActivityNotFoundException | SecurityException e) {
+            android.util.Log.w("VoiceAgent", "Couldn't open " + intent + ": " + e);
             return false;
         }
     }
@@ -896,6 +922,7 @@ public class AssistantActivity extends Activity implements Brain.Host {
 
     @Override
     public void notice(String text) {
+        android.util.Log.d("VoiceAgent", "Notice: " + text);
         addBubble(text, false);
     }
 

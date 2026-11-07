@@ -45,6 +45,48 @@ public final class WebSkills {
         }
     }
 
+    /**
+     * Free web results for a question, as plain text for Gemini to read: Bing's RSS search
+     * results plus Google News headlines (both key-less feeds). Empty if both fail.
+     */
+    public static String searchContext(String query) {
+        StringBuilder sb = new StringBuilder();
+        String q = enc(query);
+        String[] feeds = {
+                "https://news.google.com/rss/search?hl=en-IN&gl=IN&ceid=IN:en&q=" + q,
+                "https://www.bing.com/search?format=rss&setlang=en-IN&cc=IN&q=" + q,
+        };
+        for (String url : feeds) {
+            try {
+                String xml = get(url);
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("<item>(.*?)</item>", java.util.regex.Pattern.DOTALL).matcher(xml);
+                int n = 0;
+                while (m.find() && n < 6) {
+                    String item = m.group(1);
+                    String title = tag(item, "title"), desc = tag(item, "description"), date = tag(item, "pubDate");
+                    if (title.isEmpty()) continue;
+                    sb.append("- ").append(title);
+                    if (!desc.isEmpty() && !desc.equals(title)) sb.append(": ").append(desc.length() > 300 ? desc.substring(0, 300) : desc);
+                    if (!date.isEmpty()) sb.append(" (").append(date).append(")");
+                    sb.append('\n');
+                    n++;
+                }
+            } catch (IOException ignored) {
+                // try the other feed
+            }
+        }
+        return sb.toString().trim();
+    }
+
+    private static String tag(String xml, String name) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("<" + name + ">(.*?)</" + name + ">", java.util.regex.Pattern.DOTALL).matcher(xml);
+        if (!m.find()) return "";
+        String t = m.group(1).replaceAll("<!\\[CDATA\\[|\\]\\]>", "");
+        t = t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replace("&amp;", "&");
+        t = t.replaceAll("<[^>]+>", " ");
+        return t.replaceAll("\\s+", " ").trim();
+    }
+
     static String enc(String s) {
         try {
             return URLEncoder.encode(s, StandardCharsets.UTF_8.name());

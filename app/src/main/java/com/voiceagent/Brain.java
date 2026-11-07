@@ -126,7 +126,7 @@ public class Brain {
         if (pending != Pending.NONE && handlePending(s, raw)) return;
         pending = Pending.NONE;
 
-        if (ctx != null && Gemini.enabled(ctx) && !fastPath(s)) {
+        if (ctx != null && Smart.enabled(ctx) && !fastPath(s)) {
             smart(raw, s, light);
             return;
         }
@@ -136,7 +136,7 @@ public class Brain {
     /** Start a fresh conversation (the assistant was opened again). */
     public void newSession() {
         pending = Pending.NONE;
-        if (gemini != null) gemini.clearHistory();
+        if (ai != null) ai.clearHistory();
     }
 
     /** The offline, rule-based understanding. */
@@ -257,10 +257,10 @@ public class Brain {
     }
 
     // =====================================================================================
-    // Smart mode (Gemini)
+    // Smart mode (Groq and/or Gemini)
     // =====================================================================================
 
-    private Gemini gemini;
+    private Smart ai;
     private boolean warnedSmart;
 
     /** Simple, unambiguous commands are handled instantly on the phone, even in smart mode. */
@@ -281,15 +281,18 @@ public class Brain {
     }
 
     private void smart(String raw, String s, String light) {
-        if (gemini == null) gemini = new Gemini(ctx);
+        if (ai == null) ai = new Smart(ctx);
         host.thinking();
         bg.execute(() -> {
             org.json.JSONObject r = null;
             Exception err = null;
+            android.util.Log.d("VoiceAgent", "Smart mode heard: \"" + raw + "\"");
             try {
-                r = gemini.understand(raw);
+                r = ai.understand(raw);
+                android.util.Log.d("VoiceAgent", "Smart mode action: " + r);
             } catch (Exception e) {
                 err = e;
+                android.util.Log.w("VoiceAgent", "Smart mode failed", e);
             }
             final org.json.JSONObject result = r;
             final Exception error = err;
@@ -299,14 +302,15 @@ public class Brain {
                         perform(result, raw);
                         return;
                     } catch (RuntimeException e) {
+                        android.util.Log.e("VoiceAgent", "Couldn't perform smart action", e);
                         // fall through to the offline engine
                     }
                 } else if (!warnedSmart) {
                     warnedSmart = true;
                     if (error instanceof Gemini.KeyException) {
-                        host.notice("Smart mode: your Gemini key isn't working, so I'm using offline mode. Tap ⚙ to check it.");
+                        host.notice("Smart mode: your smart mode key isn't working, so I'm using offline mode. Tap ⚙ to check it.");
                     } else if (error instanceof Gemini.RateLimitException) {
-                        host.notice("Smart mode: the free Gemini limit is used up for now, so I'm using offline mode.");
+                        host.notice("Smart mode: the free AI limit is used up for now, so I'm using offline mode.");
                     } else {
                         String why = error == null || error.getMessage() == null ? "" : " (" + error.getMessage() + ")";
                         host.notice("Smart mode didn't respond, so I'm using offline mode." + why);
@@ -333,6 +337,12 @@ public class Brain {
                 return;
             case "video_call":
                 callTo(who, number, raw, true);
+                return;
+            case "whatsapp_call":
+                whatsappCall(who, a.optBoolean("video", false), raw);
+                return;
+            case "my_location":
+                myLocation(raw);
                 return;
             case "sms":
             case "whatsapp":
@@ -403,6 +413,16 @@ public class Brain {
             case "reminder": {
                 String text = a.optString("text", "").trim();
                 Calendar at = parseDateTime(a.optString("at", ""));
+                int inMinutes = a.optInt("in_minutes", 0);
+                if (inMinutes > 0) {
+                    at = Calendar.getInstance();
+                    at.add(Calendar.MINUTE, inMinutes);
+                } else if (at != null && !at.after(Calendar.getInstance())
+                        && Calendar.getInstance().getTimeInMillis() - at.getTimeInMillis() < 15 * 60_000L) {
+                    // A time a moment ago is "in a minute" rounded down, not tomorrow.
+                    at = Calendar.getInstance();
+                    at.add(Calendar.MINUTE, 1);
+                }
                 if (text.isEmpty()) {
                     pendingReminderTime = at;
                     pending = Pending.REMINDER_TEXT;
@@ -526,9 +546,24 @@ public class Brain {
                 host.launch(new Intent(Intent.ACTION_VIEW, Uri.parse(url)), say.isEmpty() ? "Here's the translation." : say);
                 return;
             }
-            case "web_search":
-                webSearch(a.optString("query", raw), say.isEmpty() ? "Here's what I found on the web." : say);
+            case "web_search": {
+                String q = a.optString("query", raw);
+                host.thinking();
+                bg.execute(() -> {
+                    String ans = null;
+                    try {
+                        ans = ai.searchAnswer(q);
+                    } catch (Exception e) {
+                        android.util.Log.w("VoiceAgent", "Search answer failed", e);
+                    }
+                    String found = ans;
+                    host.runOnUi(() -> {
+                        if (found != null) host.say(found);
+                        else webSearch(q, "Here's what I found on the web.");
+                    });
+                });
                 return;
+            }
             case "battery":
                 device("battery");
                 return;
@@ -587,6 +622,90 @@ public class Brain {
         }
         if (video) whatsappOrSms(c.name, c.number, "", true);
         else placeCall(c.number, c.name);
+    }
+
+    /** WhatsApp voice/video call straight from the contact's WhatsApp entry, or open the chat as a fallback. */
+    private void whatsappCall(String who, boolean video, String retry) {
+        if (who.isEmpty()) {
+            host.ask("Who should I call on WhatsApp?");
+            return;
+        }
+        Perm p = ensure(retry, Manifest.permission.READ_CONTACTS);
+        if (p == Perm.REQUESTED) return;
+        if (!granted(Manifest.permission.READ_CONTACTS)) {
+            host.say("I need permission to read your contacts to call someone by name.");
+            return;
+        }
+        Contacts.Match c = Contacts.find(ctx, who);
+        if (c == null) {
+            host.say("I couldn't find " + who + " in your contacts.");
+            return;
+        }
+        String mime = video ? "vnd.android.cursor.item/vnd.com.whatsapp.video.call"
+                : "vnd.android.cursor.item/vnd.com.whatsapp.voip.call";
+        String e164 = toE164(c.number);
+        String digits = e164 == null ? c.number.replaceAll("[^0-9]", "") : e164.replace("+", "");
+        long dataId = -1;
+        String[] proj = {android.provider.ContactsContract.Data._ID, android.provider.ContactsContract.Data.DATA1,
+                android.provider.ContactsContract.Data.DISPLAY_NAME};
+        try (Cursor cur = ctx.getContentResolver().query(android.provider.ContactsContract.Data.CONTENT_URI, proj,
+                android.provider.ContactsContract.Data.MIMETYPE + "=?", new String[]{mime}, null)) {
+            while (cur != null && cur.moveToNext()) {
+                String jid = cur.getString(1) == null ? "" : cur.getString(1).replaceAll("[^0-9]", "");
+                boolean sameNumber = !digits.isEmpty() && (jid.endsWith(digits) || digits.endsWith(jid)) && jid.length() >= 7;
+                if (sameNumber || (dataId < 0 && c.name.equals(cur.getString(2)))) {
+                    dataId = cur.getLong(0);
+                    if (sameNumber) break;
+                }
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("VoiceAgent", "WhatsApp contact lookup failed", e);
+        }
+        android.util.Log.d("VoiceAgent", "WhatsApp call to " + c.name + " video=" + video + " dataId=" + dataId);
+        if (dataId >= 0) {
+            Intent i = new Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(ContentUris.withAppendedId(android.provider.ContactsContract.Data.CONTENT_URI, dataId), mime)
+                    .setPackage("com.whatsapp");
+            if (host.launch(i, (video ? "Video calling " : "Calling ") + c.name + " on WhatsApp.")) return;
+        }
+        whatsappOrSms(c.name, c.number, "", true);
+    }
+
+    /** "Where am I?": current location turned into a place name on the phone (no paid API). */
+    private void myLocation(String retry) {
+        Perm p = ensure(retry, Manifest.permission.ACCESS_COARSE_LOCATION);
+        if (p == Perm.REQUESTED) return;
+        if (!granted(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            host.say("I need location permission to tell you where you are.");
+            return;
+        }
+        host.thinking();
+        withLocation(loc -> bg.execute(() -> {
+            String ans;
+            if (loc == null) {
+                ans = "I couldn't get your location. Make sure location is turned on.";
+            } else {
+                ans = null;
+                try {
+                    @SuppressWarnings("deprecation")
+                    List<android.location.Address> list = new android.location.Geocoder(ctx, Locale.getDefault())
+                            .getFromLocation(loc.getLatitude(), loc.getLongitude(), 1);
+                    if (list != null && !list.isEmpty()) {
+                        android.location.Address ad = list.get(0);
+                        List<String> bits = new ArrayList<>();
+                        for (String b : new String[]{ad.getSubLocality(), ad.getLocality(), ad.getAdminArea()}) {
+                            if (b != null && !b.isEmpty() && !bits.contains(b)) bits.add(b);
+                        }
+                        if (!bits.isEmpty()) ans = "You're in " + String.join(", ", bits) + ".";
+                    }
+                } catch (Exception e) {
+                    android.util.Log.w("VoiceAgent", "Geocoder failed", e);
+                }
+                if (ans == null) ans = String.format(Locale.US, "You're at latitude %.4f, longitude %.4f.", loc.getLatitude(), loc.getLongitude());
+            }
+            String a = ans;
+            host.runOnUi(() -> host.say(a));
+        }));
     }
 
     /** Text or WhatsApp someone by name or number (smart mode). */
@@ -1636,7 +1755,7 @@ public class Brain {
         String url = "https://api.whatsapp.com/send?phone=" + e164.replace("+", "")
                 + (body.isEmpty() ? "" : "&text=" + Uri.encode(body));
         Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-        String text = videoCall ? "Opening WhatsApp with " + name + " — tap the video button." : "Here's your WhatsApp to " + name + ". Just tap send.";
+        String text = videoCall ? "Opening WhatsApp with " + name + " — tap the call or video button at the top." : "Here's your WhatsApp to " + name + ". Just tap send.";
         if (!host.launch(i.setPackage("com.whatsapp"), text)) {
             if (!host.launch(new Intent(Intent.ACTION_VIEW, Uri.parse(url)), text)) {
                 host.say("WhatsApp doesn't seem to be installed.");
