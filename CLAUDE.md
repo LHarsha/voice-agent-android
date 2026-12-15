@@ -5,13 +5,20 @@ Goal: open it like Siri (side button / corner swipe), speak naturally, and have 
 calls, messages (SMS + WhatsApp), alarms, timers, reminders, calendar, apps, music, maps, device controls, and general questions.
 Hard constraint: **costs nothing to run.** No paid APIs, no subscriptions.
 
+## How this project is built
+
+I build with AI coding tools, and this file is the brief I give them. I decide what the app should do, design the
+fallbacks (offline rules when there's no network, Groq → Gemini when a service is busy, free search feeds when paid
+search isn't available), test every change on my own phone, and I can explain how each part works.
+
 ## Owner's rules (always follow)
 
-- **Never add Claude/AI attribution** anywhere: no `Co-Authored-By` trailers, no "Generated with Claude" lines,
-  no AI credit in commits, PRs, code comments or docs. The owner commits and pushes **themselves**.
-  Do not commit or push unless the owner explicitly asks in that moment.
+- Commits are authored by the owner, who commits and pushes **themselves**. Do not commit or push unless the owner
+  explicitly asks in that moment. No `Co-Authored-By` trailers or "Generated with" lines in commits, PRs or code
+  comments: the use of AI tools is stated openly in this file and in the README instead.
 - Never commit API keys. Keys are entered in the app at runtime (or kept in the git-ignored `local.properties` for tests).
-- Explain things in plain language; the owner is not an Android developer.
+- Explain Android-specific details in plain language, and explain *why* each change is made, so the owner can
+  explain every part of the app themselves.
 
 ## History so far (v1.0 → v1.2, built remotely without an Android SDK or a phone)
 
@@ -26,8 +33,12 @@ Hard constraint: **costs nothing to run.** No paid APIs, no subscriptions.
   `maxOutputTokens: 700`, and the reply came back empty. Now it tries `thinkingLevel: "low"`, then none, then
   `thinkingBudget: 0`, with a 4096-token cap. It falls back across models on 404/429 and reports Google's real error.
   It was verified only against a local mock server.
+- v1.3 (first version tested end to end on the phone, over USB with `adb logcat -s VoiceAgent`): native function
+  calling, conversation history, automatic model discovery with busy-model cooldowns, Groq first with Gemini as
+  backup (`Smart` router), live answers from free Google News/Bing feeds, WhatsApp calls, "where am I".
+  The Groq path still needs testing with a real key.
 
-The owner reports the app is still **bad at understanding and completing tasks**. Treat everything below as the brief.
+The flaws and plan below were written before v1.3. Items 1 and 3 and plan steps 1–3 are now largely done.
 
 ## Known flaws (why it's bad)
 
@@ -80,11 +91,13 @@ The owner reports the app is still **bad at understanding and completing tasks**
 ```
 app/src/main/java/com/voiceagent/
   AssistantActivity.java  overlay UI, SpeechRecognizer (engine list + fallback), TTS, smart-mode settings dialog
-  Brain.java              handle() → fastPath | smart (Gemini) | local rules; perform(action JSON); all intent builders
-  Gemini.java             REST client (x-goog-api-key), system prompt with action schema, history, model/thinking fallback
+  Brain.java              handle() → fastPath | smart (Smart) | local rules; perform(action JSON); all intent builders
+  Smart.java              router: Groq first, Gemini as backup, shared conversation history
+  Gemini.java             REST client, function declarations (Tools), model discovery + cooldowns, search answers
+  Groq.java               OpenAI-compatible client using the same tools and system prompt
   TimeParser.java         spoken times/durations;  MathEval.java  spoken math;  Conversions.java  units + currency
   Contacts.java / Apps.java  fuzzy + phonetic matching, relation aliases (mom/amma/…)
-  WebSkills.java          Wikipedia, DuckDuckGo instant answers, dictionary, Open-Meteo weather (all key-less)
+  WebSkills.java          Wikipedia, DuckDuckGo instant answers, dictionary, Open-Meteo weather, news/search feeds (all key-less)
   Reminders.java + ReminderReceiver + BootReceiver   AlarmManager reminders that survive reboot
   AssistTileService.java  Quick Settings tile;  OrbView.java  animated orb
 ```

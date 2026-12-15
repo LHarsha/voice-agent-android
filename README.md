@@ -123,13 +123,21 @@ You can change the voice under Settings → General management → **Text-to-spe
 - The answers come from Wikipedia, so they're short facts, not chatty AI conversation. Anything else goes to a Google search.
 - The commands are in English. Indian English (en-IN) works if that's your phone's language.
 
+## How I built this
+
+I build with AI coding tools. I decided what the app should do, designed the fallbacks (offline rules when there's no
+network, Groq first and Gemini as backup when a service is busy, free news and search feeds when paid search isn't
+available), tested every change on my own phone with `adb logcat`, and I can explain how each part works.
+The brief I give the tools (goals, my rules, known flaws and the plan) is checked into this repo.
+
 ## Project layout
 
 ```
 app/src/main/java/com/voiceagent/
   AssistantActivity.java   overlay UI, speech recognition, text-to-speech
   Brain.java               understands commands (offline rules) and carries them out
-  Gemini.java              smart mode: Gemini picks the action, Brain performs it
+  Smart.java               smart mode router: Groq first, Gemini as backup
+  Gemini.java / Groq.java  the AI picks an action through function calling, Brain performs it
   Conversions.java         units and currency
   OrbView.java             animated glowing orb
   TimeParser.java          "tomorrow at 7:30 pm", "in 20 minutes"
